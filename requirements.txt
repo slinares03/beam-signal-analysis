@@ -1,0 +1,7 @@
+# Sediment Beam Analysis — Python dependencies
+# Install with: pip install -r requirements.txt
+
+opencv-python>=4.6,<5
+numpy>=1.24
+Pillow>=10.0
+matplotlib>=3.7

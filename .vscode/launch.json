@@ -1,0 +1,33 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Run Beam Analysis GUI",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/beam_signal_analysis.py",
+            "args": ["--gui"],
+            "console": "integratedTerminal",
+            "python": "${workspaceFolder}/.venv/bin/python",
+            "justMyCode": true
+        },
+        {
+            "name": "Run via run_ui.py",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/run_ui.py",
+            "console": "integratedTerminal",
+            "python": "${workspaceFolder}/.venv/bin/python",
+            "justMyCode": true
+        },
+        {
+            "name": "Check Setup",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/check_setup.py",
+            "console": "integratedTerminal",
+            "python": "${workspaceFolder}/.venv/bin/python",
+            "justMyCode": true
+        }
+    ]
+}

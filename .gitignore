@@ -1,0 +1,44 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.pycache
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Runtime caches
+.matplotlib-cache/
+
+# IDE
+.vscode/*.log
+.idea/
+
+# Testing / type checking
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Build / dist
+build/
+dist/
+*.egg-info/
+
+# App-generated output files (regenerated on each analysis run)
+beam_signal_trace.png
+
+# Temporary export outputs (users save these wherever they choose)
+frame_*.png
+frame_*.jpg
+
+# Environment / secrets
+.env
+*.env.local
