@@ -1,9 +1,66 @@
+from __future__ import annotations
+
 import argparse
 import math
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    import numpy as np
+    from PIL import Image, ImageTk
+else:
+    np = None
+    Image = None
+    ImageTk = None
+
+# Runtime dependencies are loaded lazily so the CLI and initial GUI bootstrap
+# stay responsive before analysis work begins.
+cv2 = None
+tk = None
+filedialog = None
+messagebox = None
+ttk = None
+_RUNTIME_IMPORT_ERROR = None
+
+
+def _ensure_runtime_dependencies() -> None:
+    """Import OpenCV, NumPy, Tkinter, and Pillow only when the UI or analysis needs them."""
+    global cv2, np, Image, ImageTk, tk, filedialog, messagebox, ttk, _RUNTIME_IMPORT_ERROR
+    if cv2 is not None and np is not None and tk is not None:
+        return
+
+    if _RUNTIME_IMPORT_ERROR is not None:
+        raise RuntimeError(
+            "Required runtime dependencies could not be imported. "
+            "Install them with pip install -r requirements.txt."
+        ) from _RUNTIME_IMPORT_ERROR
+
+    try:
+        import cv2 as _cv2
+        import numpy as _np
+        import tkinter as _tk
+        from tkinter import filedialog as _filedialog, messagebox as _messagebox, ttk as _ttk
+        from PIL import Image as _Image, ImageTk as _ImageTk
+
+        cv2 = _cv2
+        np = _np
+        tk = _tk
+        filedialog = _filedialog
+        messagebox = _messagebox
+        ttk = _ttk
+        Image = _Image
+        ImageTk = _ImageTk
+    except Exception as exc:  # pragma: no cover - surfaced to users when dependencies are missing
+        _RUNTIME_IMPORT_ERROR = exc
+        raise RuntimeError(
+            "Required runtime dependencies could not be imported. "
+            "Install them with pip install -r requirements.txt."
+        ) from exc
+
 
 # Re-exec with a Tk 8.6+ interpreter before loading any heavy dependencies.
 # Runs only when launched as __main__ with system Tk 8.5 (macOS), which renders
@@ -47,20 +104,22 @@ if __name__ == "__main__" and not os.environ.get("_BEAM_TK_OK"):
                 continue
     del _tk_pre
 
-import cv2
-import numpy as np
-import tkinter as tk
-from PIL import Image, ImageTk
-from tkinter import filedialog, messagebox, ttk
-
-
 DEFAULT_VIDEO = Path("test_assets") / "molecule.mp4"
 SYNTHETIC_DEMO_VIDEO = Path("demo_beam_video.mp4")
+
+
+def _preview_render_target(mode: str) -> str:
+    if mode == "Signal Plot":
+        return "signal"
+    if mode == "BW Log":
+        return "bw"
+    return "video"
 
 
 def generate_demo_frames(fps: int = 30, total_frames: int = 120,
                         width: int = 640, height: int = 360) -> list:
     """Create in-memory synthetic frames that mimic a beam disturbance."""
+    _ensure_runtime_dependencies()
     beam_x1, beam_x2 = 220, 420
     beam_y1, beam_y2 = 130, 230
     frames = []
@@ -85,7 +144,7 @@ def generate_demo_frames(fps: int = 30, total_frames: int = 120,
     return frames
 
 
-def estimate_roi(frame: np.ndarray, roi: tuple = None) -> tuple:
+def estimate_roi(frame: Any, roi: tuple = None) -> tuple:
     """Return the default ROI around the beam when none is supplied."""
     if roi is not None:
         return roi
@@ -96,6 +155,7 @@ def estimate_roi(frame: np.ndarray, roi: tuple = None) -> tuple:
 def extract_signal_from_frames(frames: list, roi: tuple = None, blur_kernel: int = 5,
                                threshold_multiplier: float = 0.18) -> tuple:
     """Compute a frame-by-frame disturbance metric from an in-memory frame list."""
+    _ensure_runtime_dependencies()
     if not frames:
         raise ValueError("No frames were provided for analysis.")
 
@@ -145,6 +205,7 @@ def analyze_bw_composition(frames: list, roi: tuple, black_threshold: int = 60,
                            white_threshold: int = 200, allowed_deviation_pct: float = 3.0,
                            baseline_frames: int = 3) -> dict:
     """Measure black/white percentages inside the ROI and flag real visual changes."""
+    _ensure_runtime_dependencies()
     if not frames:
         return {
             "bw_metrics": np.empty((0, 4), dtype=np.float32),
@@ -242,7 +303,7 @@ def video_duration_seconds(frame_count: int, fps: float) -> float:
     return frame_count / fps if fps and fps > 0 else 0.0
 
 
-def build_bw_change_log(metrics: np.ndarray, allowed_deviation_pct: float = 0.0,
+def build_bw_change_log(metrics: Any, allowed_deviation_pct: float = 0.0,
                         fps: float = 30.0) -> str:
     """Create a grouped text log of all ROI black/white composition changes."""
     if metrics is None or len(metrics) == 0:
@@ -288,8 +349,9 @@ def build_bw_change_log(metrics: np.ndarray, allowed_deviation_pct: float = 0.0,
     return "\n".join(lines)
 
 
-def open_video_capture(video_path: Path) -> cv2.VideoCapture:
+def open_video_capture(video_path: Path):
     """Open a video with backend fallback to support real user input files."""
+    _ensure_runtime_dependencies()
     candidates = [cv2.CAP_FFMPEG, cv2.CAP_AVFOUNDATION, cv2.CAP_GSTREAMER, cv2.CAP_ANY]
     for backend in candidates:
         try:
@@ -314,6 +376,7 @@ def _fps_from_rate(rate: str) -> float:
 
 def probe_video_metadata_ffprobe(video_path: Path) -> dict:
     """Read metadata with ffprobe when OpenCV video metadata is unavailable."""
+    _ensure_runtime_dependencies()
     cmd = [
         "ffprobe", "-v", "error", "-select_streams", "v:0",
         "-show_entries", "stream=width,height,r_frame_rate,duration,nb_frames",
@@ -341,6 +404,7 @@ def probe_video_metadata_ffprobe(video_path: Path) -> dict:
 
 def load_video_frames_ffmpeg(video_path: Path) -> tuple:
     """Decode frames with ffmpeg when the installed OpenCV backend cannot read MP4."""
+    _ensure_runtime_dependencies()
     meta = probe_video_metadata_ffprobe(video_path)
     width = int(meta["width"])
     height = int(meta["height"])
@@ -376,6 +440,7 @@ def load_video_frames_ffmpeg(video_path: Path) -> tuple:
 def extract_signal(video_path: Path, roi: tuple = None, blur_kernel: int = 5,
                    threshold_multiplier: float = 0.18) -> tuple:
     """Load a video file and compute the disturbance metric frame by frame."""
+    _ensure_runtime_dependencies()
     frames, fps, _ = load_video_frames(video_path)
     signal, start_idx, end_idx, baseline, threshold, beam_roi = extract_signal_from_frames(
         frames, roi=roi, blur_kernel=blur_kernel, threshold_multiplier=threshold_multiplier
@@ -385,6 +450,7 @@ def extract_signal(video_path: Path, roi: tuple = None, blur_kernel: int = 5,
 
 def load_video_frames(video_path: Path) -> tuple:
     """Return frames, fps, and frame count for a real video path."""
+    _ensure_runtime_dependencies()
     if video_path.suffix.lower() in {".mp4", ".mov", ".avi", ".mkv"}:
         try:
             return load_video_frames_ffmpeg(video_path)
@@ -407,6 +473,7 @@ def load_video_frames(video_path: Path) -> tuple:
 
 def probe_video_metadata(video_path: Path) -> dict:
     """Read video metadata without decoding frames — fast pre-flight check."""
+    _ensure_runtime_dependencies()
     if video_path.suffix.lower() in {".mp4", ".mov", ".avi", ".mkv"}:
         try:
             return probe_video_metadata_ffprobe(video_path)
@@ -440,9 +507,11 @@ def compute_velocity(start_idx: int, end_idx: int, fps: int, beam_length_mm: flo
     }
 
 
-def plot_signal(signal: np.ndarray, threshold: float, output_path: Path,
-                fps: float = 30.0) -> None:
+def plot_signal(signal: Any, threshold: float, output_path: Path,
+                fps: float = 30.0, start_idx: int = None, end_idx: int = None,
+                bw_events: list = None) -> None:
     """Save a chart of the disturbance signal. Uses Figure directly (thread-safe, no GUI event loop)."""
+    _ensure_runtime_dependencies()
     mpl_cache_dir = Path(__file__).with_name(".matplotlib-cache")
     mpl_cache_dir.mkdir(exist_ok=True)
     os.environ.setdefault("MPLCONFIGDIR", str(mpl_cache_dir))
@@ -451,35 +520,77 @@ def plot_signal(signal: np.ndarray, threshold: float, output_path: Path,
     matplotlib.use("Agg")  # non-interactive backend; must be set before Figure import
     from matplotlib.figure import Figure as MplFigure
 
-    fig = MplFigure(figsize=(8, 4))
+    n = len(signal)
+    fig = MplFigure(figsize=(10, 4))
     ax = fig.add_subplot(111)
-    x = np.arange(len(signal))
+    x = np.arange(n)
+
+    # BW event windows (purple) — redrawn when Allowed Deviation changes
+    if bw_events:
+        first = True
+        for ev in bw_events:
+            s = max(0, int(ev.get("start_frame", 0)))
+            e = min(n - 1, int(ev.get("end_frame", 0)))
+            if s <= e:
+                ax.axvspan(s, e + 1, alpha=0.15, color="tab:purple",
+                           label="BW event" if first else "_nolegend_")
+                first = False
+
+    # Shaded disturbance window (fringe signal threshold crossing)
+    if start_idx is not None and end_idx is not None and 0 <= start_idx < end_idx <= n:
+        ax.axvspan(start_idx, end_idx, alpha=0.13, color="tab:orange",
+                   label="Disturbance window")
+
     ax.plot(x, signal, linewidth=2, color="tab:blue", label="Fringe metric")
     ax.axhline(threshold, color="tab:red", linestyle="--", linewidth=1.5, label="Threshold")
-    if len(signal):
-        tick_count = min(6, len(signal))
-        ticks = np.linspace(0, len(signal) - 1, tick_count, dtype=int)
+
+    # Dotted vertical markers at onset / offset change points
+    if start_idx is not None and 0 <= start_idx < n:
+        ax.axvline(start_idx, color="tab:green", linewidth=1.5, linestyle=":", alpha=0.9)
+    if end_idx is not None and 0 <= end_idx < n:
+        ax.axvline(end_idx, color="tab:red", linewidth=1.5, linestyle=":", alpha=0.9)
+
+    if n:
+        # Build tick set anchored to key event frames
+        tick_set = {0, n - 1}
+        if start_idx is not None:
+            tick_set.add(max(0, min(int(start_idx), n - 1)))
+        if end_idx is not None:
+            tick_set.add(max(0, min(int(end_idx), n - 1)))
+        # Signal peak inside the disturbance window
+        if start_idx is not None and end_idx is not None:
+            s = max(0, int(start_idx))
+            e = min(n - 1, int(end_idx))
+            if s < e:
+                tick_set.add(int(np.argmax(signal[s:e + 1])) + s)
+        # Pad to ~8 ticks with evenly-spaced frames
+        for t in np.linspace(0, n - 1, 8, dtype=int):
+            tick_set.add(int(t))
+
+        ticks = sorted(tick_set)
         ax.set_xticks(ticks)
         ax.set_xticklabels([
-            f"{idx}\n{frame_time_seconds(int(idx), fps):.2f}s"
+            f"f{idx}\n{frame_time_seconds(int(idx), fps):.2f}s"
             for idx in ticks
-        ])
-    ax.set_xlabel("Frame index\nSeconds")
-    ax.set_ylabel("Normalized disturbance signal")
-    ax.set_title("Frame-by-frame beam disturbance signal")
-    ax.legend(loc="best")
+        ], fontsize=7)
+
+    ax.set_xlabel("Frame  ·  Time (s)", fontsize=9)
+    ax.set_ylabel("Normalized disturbance", fontsize=9)
+    ax.set_title("Beam disturbance signal — frame / time axis", fontsize=10)
+    ax.legend(loc="upper right", fontsize=8)
     ax.grid(True, alpha=0.3)
     fig.tight_layout()
     fig.savefig(output_path, dpi=150)
 
 
-def annotate_preview_frame(frame: np.ndarray, frame_idx: int, signal: np.ndarray,
+def annotate_preview_frame(frame: Any, frame_idx: int, signal: Any,
                             threshold: float, start_idx: int, end_idx: int,
                             beam_roi: tuple, bw_metrics=None,
-                            allowed_deviation_pct: float = 0.0) -> np.ndarray:
+                            allowed_deviation_pct: float = 0.0) -> Any:
     """Overlay ROI box and status bar.  Text is rendered in a dark translucent bar
     at the very bottom of the frame — safely outside the ROI analysis area and
     never included in the brightness metric calculation."""
+    _ensure_runtime_dependencies()
     annotated = frame.copy()
     h, w = annotated.shape[:2]
     x1, y1, x2, y2 = beam_roi
@@ -523,6 +634,7 @@ def run_analysis(video_path: Path, blur_kernel: int = 5, beam_length_mm: float =
                  black_threshold: int = 60, white_threshold: int = 200,
                  allowed_deviation_pct: float = 3.0) -> dict:
     """Run the analysis and return the signal, timing, and preview data."""
+    _ensure_runtime_dependencies()
 
     if use_demo:
         frames = generate_demo_frames()
@@ -563,7 +675,9 @@ def run_analysis(video_path: Path, blur_kernel: int = 5, beam_length_mm: float =
     stats = compute_velocity(start_idx, end_idx, fps=fps, beam_length_mm=beam_length_mm)
     signal_plot_path = Path("beam_signal_trace.png")
     if save_plot:
-        plot_signal(signal, threshold, signal_plot_path, fps=fps)
+        plot_signal(signal, threshold, signal_plot_path, fps=fps,
+                    start_idx=start_idx, end_idx=end_idx,
+                    bw_events=bw_result.get("bw_events"))
 
     summary = [
         "Beam disturbance analysis",
@@ -685,11 +799,11 @@ def _analyze_video_one_pass(
 
     baseline = float(np.median([np.mean(g[y1:y2, x1:x2]) for g in buf_gray]))
 
-    def _sig_metric(gray: np.ndarray) -> float:
+    def _sig_metric(gray: Any) -> float:
         roi_blur = cv2.GaussianBlur(gray[y1:y2, x1:x2], (blur_kernel, blur_kernel), 0)
         return float((baseline - np.mean(roi_blur)) / max(baseline, 1.0))
 
-    def _bw_row(bgr: np.ndarray) -> tuple:
+    def _bw_row(bgr: Any) -> tuple:
         crop  = cv2.cvtColor(bgr[by1:by2, bx1:bx2], cv2.COLOR_BGR2GRAY)
         total = max(crop.size, 1)
         blk   = float(np.count_nonzero(crop <= black_threshold) * 100.0 / total)
@@ -814,7 +928,7 @@ class VideoFrameReader:
     def __bool__(self) -> bool:
         return self._frame_count > 0
 
-    def __getitem__(self, idx: int) -> np.ndarray:
+    def __getitem__(self, idx: int) -> Any:
         if idx < 0:
             idx += self._frame_count
         if idx < 0 or idx >= self._frame_count:
@@ -835,7 +949,7 @@ class VideoFrameReader:
         return self._path
 
     # ── Internal helpers ──────────────────────────────────────────────────────
-    def _put_cache(self, idx: int, frame: np.ndarray) -> None:
+    def _put_cache(self, idx: int, frame: Any) -> None:
         if idx in self._cache:
             return
         if len(self._cache_order) >= self._CACHE_SIZE:
@@ -855,7 +969,7 @@ class VideoFrameReader:
             self._cap = None
             return False
 
-    def _read_frame(self, idx: int) -> np.ndarray:
+    def _read_frame(self, idx: int) -> Any:
         if self._open_cap():
             if self._cap_pos != idx:
                 self._cap.set(cv2.CAP_PROP_POS_FRAMES, float(idx))
@@ -866,7 +980,7 @@ class VideoFrameReader:
                 return frame
         return self._ffmpeg_frame(idx)
 
-    def _ffmpeg_frame(self, idx: int) -> np.ndarray:
+    def _ffmpeg_frame(self, idx: int) -> Any:
         """Single-frame fallback via ffmpeg when OpenCV seek fails."""
         ts  = idx / self._fps if self._fps > 0 else 0.0
         cmd = [
@@ -895,6 +1009,7 @@ class VideoFrameReader:
 
 def launch_gui() -> None:
     """Launch the Sediment Beam Analysis GUI."""
+    _ensure_runtime_dependencies()
     import threading
     import shutil
 
@@ -902,6 +1017,10 @@ def launch_gui() -> None:
     root.title("Sediment Beam Analysis")
     root.geometry("1300x960")
     root.minsize(1000, 700)
+
+    loading_lbl = ttk.Label(root, text="Loading interface…", style="Dim.TLabel")
+    loading_lbl.place(relx=0.5, rely=0.5, anchor="center")
+    root.update_idletasks()
 
     # ── Palette ──────────────────────────────────────────────────────────────
     BG       = "#f0f2f4"
@@ -999,10 +1118,12 @@ def launch_gui() -> None:
     fps_override_var  = tk.StringVar(value="")
     play_after_id     = [None]
     resize_after_id   = [None]
+    preview_refresh_id = [None]
     signal_plot_photo = [None]
     task_id           = [0]
     change_jump_idx   = [0]
     slider_after_id   = [None]
+    settings_after_id = [None]
     _sig_plot_cache   = {"path": None, "pil_img": None}
     _slider_prog      = [False]  # suppresses _on_slider during programmatic .set() calls
 
@@ -1236,9 +1357,7 @@ def launch_gui() -> None:
               font=("Arial", 10, "bold")).pack(side="left", padx=(0, 10))
     for _mode in ("Processed", "Original", "Side by Side", "Signal Plot", "BW Log"):
         ttk.Radiobutton(mode_bar, text=_mode, variable=preview_mode_var,
-                        value=_mode, style="TRadiobutton",
-                        command=lambda: _on_mode_change()
-                        ).pack(side="left", padx=4)
+                        value=_mode, style="TRadiobutton").pack(side="left", padx=4)
 
     # Preview card
     pv_ring = ttk.Frame(right, style="Bdg.TFrame", padding=1)
@@ -1326,16 +1445,30 @@ def launch_gui() -> None:
     bw_log_scroll_x.grid(row=1, column=0, sticky="ew", padx=(8, 0), pady=(0, 8))
     bw_log_pane.grid_remove()
 
+    def _refresh_current_preview():
+        preview_refresh_id[0] = None
+        try:
+            root.update_idletasks()
+            mode = preview_mode_var.get()
+            target = _preview_render_target(mode)
+            if target == "signal":
+                _render_signal_plot_preview()
+            elif target == "bw":
+                _render_bw_log_preview()
+            elif analysis_data["frames"]:
+                _update_preview(current_frame_var.get())
+        except Exception:
+            pass
+
+    def _schedule_preview_refresh(delay: int = 0):
+        if preview_refresh_id[0] is not None:
+            root.after_cancel(preview_refresh_id[0])
+        preview_refresh_id[0] = root.after(delay, _refresh_current_preview)
+
     def _on_pv_resize(event):
         if resize_after_id[0]:
             root.after_cancel(resize_after_id[0])
-        if preview_mode_var.get() == "Signal Plot":
-            resize_after_id[0] = root.after(150, _render_signal_plot_preview)
-        elif preview_mode_var.get() == "BW Log":
-            resize_after_id[0] = root.after(150, _render_bw_log_preview)
-        else:
-            resize_after_id[0] = root.after(
-                150, lambda: _update_preview(current_frame_var.get()))
+        resize_after_id[0] = root.after(75, lambda: _schedule_preview_refresh(0))
 
     pv_card.bind("<Configure>", _on_pv_resize)
 
@@ -1652,6 +1785,16 @@ def launch_gui() -> None:
                     h, w = result["frames"][0].shape[:2]
                     result["video_width"]  = w
                     result["video_height"] = h
+                _sig_path = Path(tempfile.gettempdir()) / "beam_analysis_signal.png"
+                try:
+                    plot_signal(result["signal"], result["threshold"], _sig_path,
+                                fps=float(result.get("fps", 30.0)),
+                                start_idx=int(result.get("start_idx", 0)),
+                                end_idx=int(result.get("end_idx", 0)),
+                                bw_events=result.get("bw_events"))
+                    result["signal_image_path"] = str(_sig_path) if _sig_path.exists() else None
+                except Exception:
+                    result["signal_image_path"] = None
                 if task_id[0] == my_id:
                     root.after(0, lambda: _on_done(result))
             except Exception as exc:
@@ -1659,27 +1802,6 @@ def launch_gui() -> None:
                     root.after(0, lambda: _on_error(str(exc)))
 
         threading.Thread(target=_worker, daemon=True).start()
-
-    def _render_plot_async(signal, threshold, fps, plot_task_id):
-        def _worker():
-            sig_path = Path("beam_signal_trace.png")
-            try:
-                plot_signal(signal, threshold, sig_path, fps=fps)
-                path_value = str(sig_path) if sig_path.exists() else None
-                if task_id[0] == plot_task_id:
-                    root.after(0, lambda: _on_plot_ready(path_value))
-            except Exception:
-                if task_id[0] == plot_task_id:
-                    root.after(0, lambda: _on_plot_ready(None))
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def _on_plot_ready(path_value):
-        analysis_data["signal_image_path"] = path_value
-        _sig_plot_cache["path"] = None
-        _update_ui()
-        if preview_mode_var.get() == "Signal Plot":
-            _render_signal_plot_preview()
 
     def _refresh_bw_change_log():
         analysis_data["bw_change_log"] = build_bw_change_log(
@@ -1740,6 +1862,15 @@ def launch_gui() -> None:
                         black_threshold=black_thr, white_threshold=white_thr,
                         allowed_deviation_pct=deviation,
                     )
+                _sig_path = Path(tempfile.gettempdir()) / "beam_analysis_signal.png"
+                try:
+                    plot_signal(sig, threshold, _sig_path,
+                                fps=float(analysis_data.get("fps", 30.0)),
+                                start_idx=int(start), end_idx=int(end),
+                                bw_events=bw_result.get("bw_events"))
+                    _plot_path = str(_sig_path) if _sig_path.exists() else None
+                except Exception:
+                    _plot_path = None
                 partial = {
                     "signal":            sig,
                     "start_idx":         start,
@@ -1747,7 +1878,7 @@ def launch_gui() -> None:
                     "baseline":          baseline,
                     "threshold":         threshold,
                     "beam_roi":          beam_roi,
-                    "signal_image_path": None,
+                    "signal_image_path": _plot_path,
                     **bw_result,
                 }
                 if task_id[0] == my_id:
@@ -1771,12 +1902,6 @@ def launch_gui() -> None:
         status_var.set("Detection updated for new ROI.")
         _set_state("analysis_complete")
         _update_preview(current_frame_var.get())
-        _render_plot_async(
-            partial["signal"].copy(),
-            float(partial["threshold"]),
-            float(analysis_data.get("fps", 30.0)),
-            task_id[0],
-        )
 
     def _on_done(result: dict):
         old_frames = analysis_data.get("frames")
@@ -1818,12 +1943,6 @@ def launch_gui() -> None:
 
         status_var.set("Analysis complete.")
         _set_state("analysis_complete")
-        _render_plot_async(
-            result["signal"].copy(),
-            float(result["threshold"]),
-            float(result.get("fps", 30.0)),
-            task_id[0],
-        )
 
     def _detect_visual_changes():
         if app_state["state"] == "analyzing":
@@ -1988,7 +2107,7 @@ def launch_gui() -> None:
         scale   = min(avail_w / aspect_w, avail_h / aspect_h)
         return max(1, int(aspect_w * scale)), max(1, int(aspect_h * scale))
 
-    def _to_photo(frame: np.ndarray, w: int, h: int) -> ImageTk.PhotoImage:
+    def _to_photo(frame: Any, w: int, h: int) -> Any:
         resized = cv2.resize(frame, (w, h), interpolation=cv2.INTER_AREA)
         rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
         return ImageTk.PhotoImage(Image.fromarray(rgb))
@@ -2126,17 +2245,20 @@ def launch_gui() -> None:
             sbs_pane.grid_remove()
             bw_log_pane.grid_remove()
             sig_pane.grid()
-            _render_signal_plot_preview()
         elif mode == "BW Log":
             single_pane.grid_remove()
             sbs_pane.grid_remove()
             sig_pane.grid_remove()
             bw_log_pane.grid()
-            _render_bw_log_preview()
         elif analysis_data["frames"]:
             sig_pane.grid_remove()
             bw_log_pane.grid_remove()
-            _update_preview(current_frame_var.get())
+            if mode == "Side by Side":
+                single_pane.grid_remove()
+                sbs_pane.grid()
+            else:
+                sbs_pane.grid_remove()
+                single_pane.grid()
         else:
             sig_pane.grid_remove()
             bw_log_pane.grid_remove()
@@ -2146,6 +2268,10 @@ def launch_gui() -> None:
             else:
                 sbs_pane.grid_remove()
                 single_pane.grid()
+        root.update_idletasks()
+        _schedule_preview_refresh(10)
+
+    preview_mode_var.trace_add("write", lambda *_: _on_mode_change())
 
     # ── playback ─────────────────────────────────────────────────────────────
 
@@ -2390,6 +2516,33 @@ def launch_gui() -> None:
 
     roi_var.trace_add("write", _on_roi_text_changed)
 
+    # ── Auto-update when analysis settings change ────────────────────────────
+
+    def _schedule_rerun(*_):
+        """Debounce full re-analysis triggered by any signal-processing setting."""
+        if settings_after_id[0] is not None:
+            root.after_cancel(settings_after_id[0])
+        if app_state["state"] not in (
+            "video_loaded", "analysis_complete", "playing", "paused", "error"
+        ):
+            return
+        settings_after_id[0] = root.after(800, _do_scheduled_rerun)
+
+    def _do_scheduled_rerun():
+        settings_after_id[0] = None
+        _run_analysis(use_demo=not bool(video_var.get().strip()))
+
+    def _schedule_display_refresh(*_):
+        """Refresh velocity/results display for settings that don't require re-analysis."""
+        if not analysis_data.get("frames"):
+            return
+        _fill_results(analysis_data)
+
+    for _svar in (blur_var, threshold_var, black_thr_var, white_thr_var, deviation_var):
+        _svar.trace_add("write", _schedule_rerun)
+    for _svar in (beam_var, fps_override_var):
+        _svar.trace_add("write", _schedule_display_refresh)
+
     # ── initialise UI state ──────────────────────────────────────────────────
     _update_ui()
 
@@ -2403,6 +2556,7 @@ def launch_gui() -> None:
 
     root.after(100, lambda: _bind_left_scroll(left))
 
+    loading_lbl.destroy()
     print("[UI] UI construction complete — entering mainloop")
     root.mainloop()
 
@@ -2428,6 +2582,8 @@ def main() -> None:
     if args.roi:
         roi = tuple(map(int, args.roi.split(",")))
 
+    _ensure_runtime_dependencies()
+
     if args.demo:
         signal, start_idx, end_idx, baseline, threshold, beam_roi = extract_signal_from_frames(
             generate_demo_frames(), roi=roi, blur_kernel=args.blur_kernel,
@@ -2443,7 +2599,8 @@ def main() -> None:
         )
 
     stats = compute_velocity(start_idx, end_idx, fps=fps, beam_length_mm=args.beam_length_mm)
-    plot_signal(signal, threshold, Path("beam_signal_trace.png"), fps=fps)
+    plot_signal(signal, threshold, Path("beam_signal_trace.png"), fps=fps,
+                start_idx=start_idx, end_idx=end_idx)
 
     print("\nBeam disturbance analysis")
     print("-" * 32)
