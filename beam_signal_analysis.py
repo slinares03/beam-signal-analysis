@@ -5,6 +5,48 @@ import subprocess
 import sys
 from pathlib import Path
 
+# Re-exec with a Tk 8.6+ interpreter before loading any heavy dependencies.
+# Runs only when launched as __main__ with system Tk 8.5 (macOS), which renders
+# blank windows on dark mode.  The env-var guard prevents infinite re-exec loops.
+if __name__ == "__main__" and not os.environ.get("_BEAM_TK_OK"):
+    import tkinter as _tk_pre
+    if float(_tk_pre.TkVersion) < 8.6:
+        _candidates = [
+            "/opt/anaconda3/bin/python3.11",
+            "/opt/anaconda3/bin/python3.10",
+            "/opt/anaconda3/bin/python3.9",
+            "/opt/anaconda3/bin/python3",
+            os.path.expanduser("~/anaconda3/bin/python3.11"),
+            os.path.expanduser("~/anaconda3/bin/python3.10"),
+            os.path.expanduser("~/anaconda3/bin/python3"),
+            os.path.expanduser("~/opt/anaconda3/bin/python3.11"),
+            os.path.expanduser("~/opt/anaconda3/bin/python3"),
+            "/opt/homebrew/bin/python3.11",
+            "/opt/homebrew/bin/python3.10",
+            "/opt/homebrew/bin/python3",
+            "/usr/local/bin/python3.11",
+            "/usr/local/bin/python3.10",
+            "/usr/local/bin/python3",
+        ]
+        for _py in _candidates:
+            if not os.path.isfile(_py):
+                continue
+            try:
+                _r = subprocess.run(
+                    [_py, "-c", "import tkinter; print(tkinter.TkVersion)"],
+                    capture_output=True, text=True, timeout=5,
+                )
+                if _r.returncode == 0 and float(_r.stdout.strip()) >= 8.6:
+                    raise SystemExit(subprocess.call(
+                        [_py] + sys.argv,
+                        env={**os.environ, "_BEAM_TK_OK": "1"},
+                    ))
+            except SystemExit:
+                raise
+            except Exception:
+                continue
+    del _tk_pre
+
 import cv2
 import numpy as np
 import tkinter as tk
@@ -962,6 +1004,7 @@ def launch_gui() -> None:
     change_jump_idx   = [0]
     slider_after_id   = [None]
     _sig_plot_cache   = {"path": None, "pil_img": None}
+    _slider_prog      = [False]  # suppresses _on_slider during programmatic .set() calls
 
     # ── Widget helpers ───────────────────────────────────────────────────────
     def _btn(parent, text, cmd, primary=False, **kw):
@@ -1839,7 +1882,7 @@ def launch_gui() -> None:
         events = analysis_data.get("bw_events", [])
         if events:
             first = events[0]["jump_frame"]
-            slider.set(float(first))
+            _set_slider(first)
             _update_preview(first)
             allowed = analysis_data.get("bw_allowed_deviation_pct", 0.0)
             status_var.set(
@@ -1935,7 +1978,6 @@ def launch_gui() -> None:
 
     def _display_size(container, aspect_w, aspect_h, num_panels=1):
         """Return (w, h) scaled to fit container, preserving aspect ratio."""
-        container.update_idletasks()
         cw = container.winfo_width()
         ch = container.winfo_height()
         if cw < 20 or ch < 20 or aspect_w == 0 or aspect_h == 0:
@@ -2040,7 +2082,6 @@ def launch_gui() -> None:
             sbs_pane.grid_remove()
             single_pane.grid()
             # Fit video into canvas with letterboxing; store mapping for ROI interaction
-            preview_canvas.update_idletasks()
             cw    = max(preview_canvas.winfo_width(),  100)
             ch    = max(preview_canvas.winfo_height(),  60)
             scale = min((cw - 16) / vw, (ch - 16) / vh)
@@ -2062,13 +2103,17 @@ def launch_gui() -> None:
 
         _update_debug_strip(frame_idx)
 
+    def _set_slider(v):
+        """Set slider value without triggering _on_slider."""
+        _slider_prog[0] = True
+        slider.set(float(v))
+        _slider_prog[0] = False
+
     def _on_slider(value):
-        if not analysis_data["frames"]:
+        if _slider_prog[0] or not analysis_data["frames"]:
             return
         idx = int(float(value))
-        # Update frame counter text immediately so it feels responsive
         _set_frame_info(idx)
-        # Debounce the expensive pixel render to ~30 ms
         if slider_after_id[0]:
             root.after_cancel(slider_after_id[0])
         slider_after_id[0] = root.after(30, lambda: _update_preview(idx))
@@ -2119,7 +2164,7 @@ def launch_gui() -> None:
             _stop_play()
             _set_state("analysis_complete")
             return
-        slider.set(float(next_idx))
+        _set_slider(next_idx)
         _update_preview(next_idx)
         spd_map = {"0.5×": 0.5, "1×": 1.0, "2×": 2.0, "4×": 4.0}
         speed   = spd_map.get(speed_var.get(), 1.0)
@@ -2153,7 +2198,7 @@ def launch_gui() -> None:
         except Exception as exc:
             messagebox.showerror("Disturbance unavailable", str(exc))
             return
-        slider.set(float(frame))
+        _set_slider(frame)
         _update_preview(frame)
         status_var.set(f"Showing detected beam-signal start at frame {frame}.")
 
@@ -2172,7 +2217,7 @@ def launch_gui() -> None:
         except Exception as exc:
             messagebox.showerror("Key movement unavailable", str(exc))
             return
-        slider.set(float(peak))
+        _set_slider(peak)
         _update_preview(peak)
 
     def _jump_to_change():
@@ -2184,7 +2229,7 @@ def launch_gui() -> None:
         event = events[idx]
         frame = int(event["jump_frame"])
         change_jump_idx[0] = (idx + 1) % len(events)
-        slider.set(float(frame))
+        _set_slider(frame)
         _update_preview(frame)
         status_var.set(
             f"Showing visual change {idx + 1} of {len(events)} at frame {frame}."
@@ -2214,7 +2259,6 @@ def launch_gui() -> None:
         sbs_pane.grid_remove()
         sig_pane.grid()
         signal_plot_canvas.delete("all")
-        signal_plot_canvas.update_idletasks()
         cw = max(signal_plot_canvas.winfo_width(),  100)
         ch = max(signal_plot_canvas.winfo_height(),  60)
 
