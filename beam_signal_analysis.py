@@ -28,38 +28,55 @@ _RUNTIME_IMPORT_ERROR = None
 
 
 def _ensure_runtime_dependencies() -> None:
-    """Import OpenCV, NumPy, Tkinter, and Pillow only when the UI or analysis needs them."""
+    """Import OpenCV, NumPy, Tkinter, and Pillow — auto-installs packages if missing."""
     global cv2, np, Image, ImageTk, tk, filedialog, messagebox, ttk, _RUNTIME_IMPORT_ERROR
     if cv2 is not None and np is not None and tk is not None:
         return
 
     if _RUNTIME_IMPORT_ERROR is not None:
         raise RuntimeError(
-            "Required runtime dependencies could not be imported. "
-            "Install them with pip install -r requirements.txt."
+            "Required packages could not be imported.\n"
+            "Run start.bat (Windows) or start.command (macOS) to set up automatically,\n"
+            "or run:  pip install -r requirements.txt"
         ) from _RUNTIME_IMPORT_ERROR
 
-    try:
+    def _do_import():
         import cv2 as _cv2
         import numpy as _np
         import tkinter as _tk
-        from tkinter import filedialog as _filedialog, messagebox as _messagebox, ttk as _ttk
-        from PIL import Image as _Image, ImageTk as _ImageTk
+        from tkinter import filedialog as _fd, messagebox as _mb, ttk as _ttk
+        from PIL import Image as _Im, ImageTk as _ITk
+        return _cv2, _np, _tk, _fd, _mb, _ttk, _Im, _ITk
 
-        cv2 = _cv2
-        np = _np
-        tk = _tk
-        filedialog = _filedialog
-        messagebox = _messagebox
-        ttk = _ttk
-        Image = _Image
-        ImageTk = _ImageTk
-    except Exception as exc:  # pragma: no cover - surfaced to users when dependencies are missing
-        _RUNTIME_IMPORT_ERROR = exc
-        raise RuntimeError(
-            "Required runtime dependencies could not be imported. "
-            "Install them with pip install -r requirements.txt."
-        ) from exc
+    try:
+        _cv2, _np, _tk, _fd, _mb, _ttk, _Im, _ITk = _do_import()
+    except Exception as exc:
+        # Packages missing — try to auto-install from requirements.txt then retry.
+        _req = Path(__file__).with_name("requirements.txt")
+        try:
+            print("Required packages not found — installing automatically...")
+            subprocess.check_call(
+                [sys.executable, "-m", "pip", "install", "--quiet", "-r", str(_req)],
+                timeout=300,
+            )
+            print("Packages installed — continuing.")
+            _cv2, _np, _tk, _fd, _mb, _ttk, _Im, _ITk = _do_import()
+        except Exception:
+            _RUNTIME_IMPORT_ERROR = exc
+            raise RuntimeError(
+                "Required packages could not be imported or installed.\n"
+                "Run start.bat (Windows) or start.command (macOS) to set up automatically,\n"
+                "or run:  pip install -r requirements.txt"
+            ) from exc
+
+    cv2 = _cv2
+    np = _np
+    tk = _tk
+    filedialog = _fd
+    messagebox = _mb
+    ttk = _ttk
+    Image = _Im
+    ImageTk = _ITk
 
 
 # Re-exec with a Tk 8.6+ interpreter before loading any heavy dependencies.

@@ -36,11 +36,17 @@ python start.py
 ### macOS
 
 **Option 1 — Double-click (easiest)**  
-Double-click **`start.command`** in the project folder.  
-The first time, macOS may show a security warning — right-click the file and choose **Open** to allow it.
+Double-click **`start.command`** in the project folder.
+
+> **First-time security warning:** macOS blocks files downloaded from the internet by default.  
+> If you see *"start.command cannot be opened"*:
+> 1. **Right-click** `start.command` → choose **Open**
+> 2. Click **Open** again in the dialog that appears
+>
+> You only need to do this once. After that, double-clicking works normally and the warning won't appear again.
 
 **Option 2 — Terminal**  
-Open Terminal in the project folder and run:
+Open Terminal, `cd` into the project folder, and run:
 ```
 python3 start.py
 ```
@@ -92,8 +98,8 @@ On Windows, make sure **"Add Python to PATH"** is checked during installation, t
 **"Package install failed" or no internet during first launch**  
 Connect to the internet and run the start file again.
 
-**macOS: "start.command can't be opened"**  
-Right-click the file → **Open** → **Open** again in the dialog. You only need to do this once.
+**macOS: "start.command can't be opened" security warning**  
+Right-click `start.command` → **Open** → click **Open** again in the dialog. You only need to do this once — after that, double-clicking works normally.
 
 **The app opens a blank or broken window**  
 Your Python may be too old. Install Python 3.11 from [python.org/downloads](https://www.python.org/downloads/) and run the start file again — it will automatically use the newer version.
