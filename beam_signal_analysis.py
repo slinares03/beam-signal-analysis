@@ -218,16 +218,109 @@ def extract_signal_from_frames(frames: list, roi: tuple = None, blur_kernel: int
     return smooth, start_idx, end_idx, baseline, threshold, (x1, y1, x2, y2)
 
 
+# Column layout of the bw_metrics array.  Named because the deviation score is
+# NOT the last-but-one column any more; indexing it by hand invites mistakes.
+BW_BLACK, BW_WHITE, BW_RED, BW_RED_LUM, BW_DEV = 0, 1, 2, 3, 4
+BW_COLUMNS = 5
+
+# A red region must cover at least this share of the ROI before its brightness
+# is considered meaningful.  Below it there is no red to compare, so brightness
+# deviation is suppressed (coverage changes are caught by BW_RED instead).
+RED_LUM_MIN_COVERAGE_PCT = 0.5
+
+
+def red_mask(bgr_crop: Any, red_threshold: int = 40) -> Any:
+    """Boolean mask of pixels in a BGR crop where red visibly dominates.
+
+    A pixel counts as red when its red channel exceeds the strongest of the
+    other two channels by at least ``red_threshold``.  Working on the channel
+    margin rather than raw red intensity keeps greys and whites (where all
+    three channels are high and roughly equal) out of the count."""
+    crop = bgr_crop.astype(np.int16)
+    other = np.maximum(crop[:, :, 0], crop[:, :, 1])   # max(blue, green)
+    return (crop[:, :, 2] - other) >= red_threshold    # red dominance margin
+
+
+def red_percentage(bgr_crop: Any, red_threshold: int = 40) -> float:
+    """Percentage of pixels in a BGR crop where red visibly dominates."""
+    mask = red_mask(bgr_crop, red_threshold)
+    return float(np.count_nonzero(mask) * 100.0 / max(mask.size, 1))
+
+
+def measure_bw_red(bgr_crop: Any, black_threshold: int = 60,
+                   white_threshold: int = 200, red_threshold: int = 40) -> tuple:
+    """Measure one ROI crop -> (black_pct, white_pct, red_pct, red_lum_pct).
+
+    The three colour classes are mutually exclusive: a red-dominant pixel is
+    counted as red and never as black or white.  This matters because red is
+    dark in luminance terms -- pure red BGR(0,0,255) is only ~76 grey -- so a
+    luminance-only black test would count almost any red as black and report a
+    red change as a "black" deviation.
+
+    ``red_lum_pct`` is the mean brightness of the red pixels expressed as a
+    percentage of full scale (0-100), so a red region that merely gets darker
+    or brighter without changing area is still visible as a red change.  It is
+    0.0 when no red is present."""
+    gray = cv2.cvtColor(bgr_crop, cv2.COLOR_BGR2GRAY)
+    total = max(gray.size, 1)
+
+    is_red = red_mask(bgr_crop, red_threshold)
+    is_black = (gray <= black_threshold) & ~is_red
+    is_white = (gray >= white_threshold) & ~is_red
+
+    red_count = int(np.count_nonzero(is_red))
+    red_lum_pct = (float(gray[is_red].mean()) * 100.0 / 255.0
+                   if red_count else 0.0)
+
+    return (float(np.count_nonzero(is_black) * 100.0 / total),
+            float(np.count_nonzero(is_white) * 100.0 / total),
+            float(red_count * 100.0 / total),
+            red_lum_pct)
+
+
+def _bw_red_deltas(metrics: Any, base_n: int) -> tuple:
+    """Baseline the metric columns and fill in the deviation score.
+
+    Returns (baseline_dict, deltas) where deltas has one column per tracked
+    channel.  Red brightness only contributes where both the frame and the
+    baseline actually contain red, so appearing/vanishing red does not show up
+    as a spurious brightness swing."""
+    base = np.median(metrics[:base_n, :BW_RED_LUM + 1], axis=0)
+    d_black = metrics[:, BW_BLACK] - base[BW_BLACK]
+    d_white = metrics[:, BW_WHITE] - base[BW_WHITE]
+    d_red = metrics[:, BW_RED] - base[BW_RED]
+
+    d_red_lum = metrics[:, BW_RED_LUM] - base[BW_RED_LUM]
+    has_red = ((metrics[:, BW_RED] >= RED_LUM_MIN_COVERAGE_PCT)
+               & (base[BW_RED] >= RED_LUM_MIN_COVERAGE_PCT))
+    d_red_lum = np.where(has_red, d_red_lum, 0.0)
+
+    deltas = (d_black, d_white, d_red, d_red_lum)
+    score = np.abs(d_black)
+    for d in deltas[1:]:
+        score = np.maximum(score, np.abs(d))
+    metrics[:, BW_DEV] = score
+
+    baseline = {
+        "black_pct": float(base[BW_BLACK]),
+        "white_pct": float(base[BW_WHITE]),
+        "red_pct": float(base[BW_RED]),
+        "red_lum_pct": float(base[BW_RED_LUM]),
+    }
+    return baseline, deltas, score
+
+
 def analyze_bw_composition(frames: list, roi: tuple, black_threshold: int = 60,
                            white_threshold: int = 200, allowed_deviation_pct: float = 3.0,
-                           baseline_frames: int = 3) -> dict:
-    """Measure black/white percentages inside the ROI and flag real visual changes."""
+                           baseline_frames: int = 3, red_threshold: int = 40) -> dict:
+    """Measure black/white/red percentages inside the ROI and flag real visual changes."""
     _ensure_runtime_dependencies()
     if not frames:
         return {
-            "bw_metrics": np.empty((0, 4), dtype=np.float32),
+            "bw_metrics": np.empty((0, BW_COLUMNS), dtype=np.float32),
             "bw_events": [],
-            "bw_baseline": {"black_pct": 0.0, "white_pct": 0.0},
+            "bw_baseline": {"black_pct": 0.0, "white_pct": 0.0, "red_pct": 0.0,
+                            "red_lum_pct": 0.0},
             "bw_allowed_deviation_pct": max(float(allowed_deviation_pct), 0.0),
         }
 
@@ -241,23 +334,16 @@ def analyze_bw_composition(frames: list, roi: tuple, black_threshold: int = 60,
     white_threshold = max(0, min(int(white_threshold), 255))
     if white_threshold <= black_threshold:
         white_threshold = min(255, black_threshold + 1)
+    red_threshold = max(0, min(int(red_threshold), 255))
 
-    rows = []
-    for frame in frames:
-        gray = cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
-        total = max(gray.size, 1)
-        black_pct = float(np.count_nonzero(gray <= black_threshold) * 100.0 / total)
-        white_pct = float(np.count_nonzero(gray >= white_threshold) * 100.0 / total)
-        rows.append((black_pct, white_pct, black_pct + white_pct, 0.0))
+    rows = [measure_bw_red(frame[y1:y2, x1:x2], black_threshold,
+                           white_threshold, red_threshold) + (0.0,)
+            for frame in frames]
 
     metrics = np.asarray(rows, dtype=np.float32)
     base_n = max(1, min(int(baseline_frames), len(metrics)))
-    base_black = float(np.median(metrics[:base_n, 0]))
-    base_white = float(np.median(metrics[:base_n, 1]))
-    delta_black = metrics[:, 0] - base_black
-    delta_white = metrics[:, 1] - base_white
-    delta_score = np.maximum(np.abs(delta_black), np.abs(delta_white))
-    metrics[:, 3] = delta_score
+    bw_baseline, deltas, delta_score = _bw_red_deltas(metrics, base_n)
+    delta_black, delta_white, delta_red, delta_red_lum = deltas
 
     allowed_deviation_pct = max(float(allowed_deviation_pct), 0.0)
     active = delta_score > allowed_deviation_pct
@@ -278,10 +364,14 @@ def analyze_bw_composition(frames: list, roi: tuple, black_threshold: int = 60,
             "end_frame": int(end),
             "peak_frame": int(peak),
             "jump_frame": int(start),
-            "black_pct": float(metrics[peak, 0]),
-            "white_pct": float(metrics[peak, 1]),
+            "black_pct": float(metrics[peak, BW_BLACK]),
+            "white_pct": float(metrics[peak, BW_WHITE]),
+            "red_pct": float(metrics[peak, BW_RED]),
+            "red_lum_pct": float(metrics[peak, BW_RED_LUM]),
             "delta_black_pct": float(delta_black[peak]),
             "delta_white_pct": float(delta_white[peak]),
+            "delta_red_pct": float(delta_red[peak]),
+            "delta_red_lum_pct": float(delta_red_lum[peak]),
             "max_deviation_pct": float(delta_score[peak]),
         })
         idx += 1
@@ -289,7 +379,7 @@ def analyze_bw_composition(frames: list, roi: tuple, black_threshold: int = 60,
     return {
         "bw_metrics": metrics,
         "bw_events": events,
-        "bw_baseline": {"black_pct": base_black, "white_pct": base_white},
+        "bw_baseline": bw_baseline,
         "bw_allowed_deviation_pct": allowed_deviation_pct,
     }
 
@@ -297,7 +387,7 @@ def analyze_bw_composition(frames: list, roi: tuple, black_threshold: int = 60,
 def format_bw_event_details(events: list, fps: float, max_events: int = 4) -> str:
     """Return compact alert details for the results panel."""
     if not events:
-        return "No ROI black/white changes detected."
+        return "No ROI black/white/red changes detected."
     lines = []
     for n, event in enumerate(events[:max_events], start=1):
         t = event["jump_frame"] / fps if fps > 0 else 0.0
@@ -305,6 +395,8 @@ def format_bw_event_details(events: list, fps: float, max_events: int = 4) -> st
             f"#{n} f{event['start_frame']}-{event['end_frame']} "
             f"t={t:.2f}s B {event['black_pct']:.1f}% "
             f"W {event['white_pct']:.1f}% "
+            f"R {event.get('red_pct', 0.0):.1f}% "
+            f"RL {event.get('red_lum_pct', 0.0):.1f}% "
             f"dev {event['max_deviation_pct']:.1f}%"
         )
     if len(events) > max_events:
@@ -322,26 +414,25 @@ def video_duration_seconds(frame_count: int, fps: float) -> float:
 
 def build_bw_change_log(metrics: Any, allowed_deviation_pct: float = 0.0,
                         fps: float = 30.0) -> str:
-    """Create a grouped text log of all ROI black/white composition changes."""
+    """Create a grouped text log of all ROI black/white/red composition changes."""
     if metrics is None or len(metrics) == 0:
-        return "No black/white ROI metrics are available. Run analysis first."
+        return "No black/white/red ROI metrics are available. Run analysis first."
 
     lines = [
-        "Black/white ROI change log",
+        "Black/white/red ROI change log",
         f"Allowed deviation: > {allowed_deviation_pct:.2f}%",
         "",
     ]
     def _display_key(row):
-        black = f"{float(row[0]):.1f}"
-        white = f"{float(row[1]):.1f}"
-        dev = f"{float(row[3]):.1f}"
-        status = "DISTURBANCE" if float(row[3]) > allowed_deviation_pct else "baseline"
-        return black, white, dev, status
+        """Rounded display values — consecutive frames sharing these are grouped."""
+        dev = float(row[BW_DEV])
+        return (f"{float(row[BW_BLACK]):.1f}", f"{float(row[BW_WHITE]):.1f}",
+                f"{float(row[BW_RED]):.1f}", f"{float(row[BW_RED_LUM]):.1f}",
+                f"{dev:.1f}",
+                "DISTURBANCE" if dev > allowed_deviation_pct else "baseline")
 
-    start = 0
-    prev_black, prev_white, prev_dev, prev_status = _display_key(metrics[0])
-
-    def _append_line(s, e, black, white, dev, status):
+    def _append_line(s, e, key):
+        black, white, red, red_lum, dev, status = key
         frame_text = f"frame={s}" if s == e else f"frames={s} to {e}"
         if s == e:
             time_text = f"time={frame_time_seconds(s, fps):.2f}s"
@@ -351,18 +442,20 @@ def build_bw_change_log(metrics: Any, allowed_deviation_pct: float = 0.0,
                 f"to {frame_time_seconds(e, fps):.2f}s"
             )
         lines.append(
-            f"{frame_text} {time_text} black={black}% white={white}% "
-            f"bw_dev={dev}% {status}"
+            f"{frame_text} {time_text} black={black}% white={white}% red={red}% "
+            f"red_lum={red_lum}% bw_dev={dev}% {status}"
         )
 
+    start = 0
+    prev = _display_key(metrics[0])
     for idx in range(1, len(metrics)):
-        black, white, dev, status = _display_key(metrics[idx])
-        if (black, white, dev, status) != (prev_black, prev_white, prev_dev, prev_status):
-            _append_line(start, idx - 1, prev_black, prev_white, prev_dev, prev_status)
+        key = _display_key(metrics[idx])
+        if key != prev:
+            _append_line(start, idx - 1, prev)
             start = idx
-            prev_black, prev_white, prev_dev, prev_status = black, white, dev, status
+            prev = key
 
-    _append_line(start, len(metrics) - 1, prev_black, prev_white, prev_dev, prev_status)
+    _append_line(start, len(metrics) - 1, prev)
     return "\n".join(lines)
 
 
@@ -614,7 +707,7 @@ def annotate_preview_frame(frame: Any, frame_idx: int, signal: Any,
     cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 255, 255), 2)
 
     if bw_metrics is not None and len(bw_metrics) > frame_idx:
-        bw_dev = float(bw_metrics[frame_idx][3])
+        bw_dev = float(bw_metrics[frame_idx][BW_DEV])
         state = "visual change" if bw_dev > allowed_deviation_pct else "baseline"
     else:
         state = "beam signal" if start_idx <= frame_idx <= end_idx else "baseline"
@@ -649,7 +742,8 @@ def run_analysis(video_path: Path, blur_kernel: int = 5, beam_length_mm: float =
                  threshold_multiplier: float = 0.18, roi: tuple = None,
                  use_demo: bool = False, save_plot: bool = True,
                  black_threshold: int = 60, white_threshold: int = 200,
-                 allowed_deviation_pct: float = 3.0) -> dict:
+                 allowed_deviation_pct: float = 3.0,
+                 red_threshold: int = 40) -> dict:
     """Run the analysis and return the signal, timing, and preview data."""
     _ensure_runtime_dependencies()
 
@@ -663,6 +757,7 @@ def run_analysis(video_path: Path, blur_kernel: int = 5, beam_length_mm: float =
             frames, beam_roi,
             black_threshold=black_threshold, white_threshold=white_threshold,
             allowed_deviation_pct=allowed_deviation_pct,
+            red_threshold=red_threshold,
         )
     else:
         if not os.path.isfile(video_path):
@@ -673,6 +768,7 @@ def run_analysis(video_path: Path, blur_kernel: int = 5, beam_length_mm: float =
             threshold_multiplier=threshold_multiplier,
             black_threshold=black_threshold, white_threshold=white_threshold,
             allowed_deviation_pct=allowed_deviation_pct,
+            red_threshold=red_threshold,
         )
         fps       = r["fps"]
         signal    = r["signal"]
@@ -775,6 +871,7 @@ def _analyze_video_one_pass(
     black_threshold: int = 60,
     white_threshold: int = 200,
     allowed_deviation_pct: float = 3.0,
+    red_threshold: int = 40,
 ) -> dict:
     """Stream through the video exactly once, computing all metrics with no frame buffer.
 
@@ -789,6 +886,7 @@ def _analyze_video_one_pass(
     white_threshold = max(0, min(int(white_threshold), 255))
     if white_threshold <= black_threshold:
         white_threshold = min(255, black_threshold + 1)
+    red_threshold = max(0, min(int(red_threshold), 255))
 
     gen = _iter_video_frames(video_path)
 
@@ -821,11 +919,8 @@ def _analyze_video_one_pass(
         return float((baseline - np.mean(roi_blur)) / max(baseline, 1.0))
 
     def _bw_row(bgr: Any) -> tuple:
-        crop  = cv2.cvtColor(bgr[by1:by2, bx1:bx2], cv2.COLOR_BGR2GRAY)
-        total = max(crop.size, 1)
-        blk   = float(np.count_nonzero(crop <= black_threshold) * 100.0 / total)
-        wht   = float(np.count_nonzero(crop >= white_threshold) * 100.0 / total)
-        return (blk, wht, blk + wht, 0.0)
+        return measure_bw_red(bgr[by1:by2, bx1:bx2], black_threshold,
+                              white_threshold, red_threshold) + (0.0,)
 
     # Process the buffered first 10 frames, then continue streaming the rest
     signal_metrics: list = [_sig_metric(g) for g in buf_gray]
@@ -860,15 +955,11 @@ def _analyze_video_one_pass(
     start_idx = int(np.argmax(active))
     end_idx   = int(len(active) - 1 - np.argmax(active[::-1]))
 
-    # BW post-processing (mirrors analyze_bw_composition logic exactly)
+    # BW post-processing — shares the baselining helper with analyze_bw_composition
     bw_arr   = np.asarray(bw_rows, dtype=np.float32)
     base_n   = max(1, min(3, len(bw_arr)))
-    base_blk = float(np.median(bw_arr[:base_n, 0]))
-    base_wht = float(np.median(bw_arr[:base_n, 1]))
-    d_blk    = bw_arr[:, 0] - base_blk
-    d_wht    = bw_arr[:, 1] - base_wht
-    delta    = np.maximum(np.abs(d_blk), np.abs(d_wht))
-    bw_arr[:, 3] = delta
+    bw_base, bw_deltas, delta = _bw_red_deltas(bw_arr, base_n)
+    d_blk, d_wht, d_red, d_red_lum = bw_deltas
 
     allowed_dev = max(float(allowed_deviation_pct), 0.0)
     active_bw   = delta > allowed_dev
@@ -889,10 +980,14 @@ def _analyze_video_one_pass(
             "end_frame":         int(ee),
             "peak_frame":        int(peak),
             "jump_frame":        int(es),
-            "black_pct":         float(bw_arr[peak, 0]),
-            "white_pct":         float(bw_arr[peak, 1]),
+            "black_pct":         float(bw_arr[peak, BW_BLACK]),
+            "white_pct":         float(bw_arr[peak, BW_WHITE]),
+            "red_pct":           float(bw_arr[peak, BW_RED]),
+            "red_lum_pct":       float(bw_arr[peak, BW_RED_LUM]),
             "delta_black_pct":   float(d_blk[peak]),
             "delta_white_pct":   float(d_wht[peak]),
+            "delta_red_pct":     float(d_red[peak]),
+            "delta_red_lum_pct": float(d_red_lum[peak]),
             "max_deviation_pct": float(delta[peak]),
         })
         i += 1
@@ -910,7 +1005,7 @@ def _analyze_video_one_pass(
         "beam_roi":               beam_roi,
         "bw_metrics":             bw_arr,
         "bw_events":              bw_events,
-        "bw_baseline":            {"black_pct": base_blk, "white_pct": base_wht},
+        "bw_baseline":            bw_base,
         "bw_allowed_deviation_pct": allowed_dev,
     }
 
@@ -1110,8 +1205,10 @@ def launch_gui() -> None:
         "beam_roi": (0, 0, 0, 0), "fps": 30.0, "baseline": 0.0,
         "signal_image_path": None, "video_width": 0, "video_height": 0,
         "current_proc_frame": None,
-        "bw_metrics": np.empty((0, 4), dtype=np.float32),
-        "bw_events": [], "bw_baseline": {"black_pct": 0.0, "white_pct": 0.0},
+        "bw_metrics": np.empty((0, BW_COLUMNS), dtype=np.float32),
+        "bw_events": [],
+        "bw_baseline": {"black_pct": 0.0, "white_pct": 0.0, "red_pct": 0.0,
+                        "red_lum_pct": 0.0},
         "bw_change_log": "",
     }
 
@@ -1121,6 +1218,7 @@ def launch_gui() -> None:
     threshold_var     = tk.StringVar(value="0.18")
     black_thr_var     = tk.StringVar(value="60")
     white_thr_var     = tk.StringVar(value="200")
+    red_thr_var       = tk.StringVar(value="40")
     deviation_var     = tk.StringVar(value="3.0")
     roi_var           = tk.StringVar(value="")
     current_frame_var = tk.IntVar(value=0)
@@ -1230,9 +1328,16 @@ def launch_gui() -> None:
                 ttk.Label(rg, text=lbl_text + ":", style="Fld.TLabel",
                           width=22).grid(row=r, column=col_off * 2,
                                          sticky="w", padx=(0, 4), pady=1)
-                ttk.Label(rg, textvariable=result_vars[key], style="Card.TLabel",
-                          width=24).grid(row=r, column=col_off * 2 + 1,
-                                         sticky="w", pady=1)
+                # The alerts line carries three baseline percentages, so let it
+                # wrap instead of clipping at the fixed value-column width.
+                if key == "bw_alerts":
+                    val_lbl = ttk.Label(rg, textvariable=result_vars[key],
+                                        style="Card.TLabel", wraplength=300,
+                                        justify="left")
+                else:
+                    val_lbl = ttk.Label(rg, textvariable=result_vars[key],
+                                        style="Card.TLabel", width=24)
+                val_lbl.grid(row=r, column=col_off * 2 + 1, sticky="w", pady=1)
 
     # Export card
     exp_ring = ttk.Frame(bot, style="Bdg.TFrame", padding=1)
@@ -1322,6 +1427,8 @@ def launch_gui() -> None:
                  "0-255 intensity cutoff")
     _entry_group(stb, "White Threshold",        white_thr_var,
                  "0-255 intensity cutoff")
+    _entry_group(stb, "Red Threshold",          red_thr_var,
+                 "0-255 red dominance margin")
     _entry_group(stb, "Allowed Deviation (%)",  deviation_var,
                  "Percent change before alert")
     _entry_group(stb, "ROI  (x1,y1,x2,y2)",   roi_var,
@@ -1435,7 +1542,7 @@ def launch_gui() -> None:
     signal_plot_canvas.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
     sig_pane.grid_remove()
 
-    # Black/white change log pane
+    # Black/white/red change log pane
     bw_log_pane = ttk.Frame(pv_card, style="Card.TFrame")
     bw_log_pane.grid(row=1, column=0, columnspan=2, sticky="nsew")
     bw_log_pane.rowconfigure(0, weight=1)
@@ -1753,20 +1860,28 @@ def launch_gui() -> None:
             raise ValueError("White Threshold must be greater than Black Threshold.")
 
         try:
+            red_thr = int(red_thr_var.get().strip())
+            if not 0 <= red_thr <= 255:
+                raise ValueError()
+        except ValueError:
+            raise ValueError("Red Threshold must be an integer from 0 to 255.")
+
+        try:
             deviation = float(deviation_var.get().strip())
             if deviation < 0:
                 raise ValueError()
         except ValueError:
             raise ValueError("Allowed Deviation must be zero or a positive percent.")
 
-        return blur_k, beam_l, thr, roi, black_thr, white_thr, deviation
+        return blur_k, beam_l, thr, roi, black_thr, white_thr, red_thr, deviation
 
     def _run_analysis(use_demo: bool = False):
         if app_state["state"] == "analyzing":
             status_var.set("Analysis already running — please wait.")
             return
         try:
-            blur_k, beam_l, thr, roi, black_thr, white_thr, deviation = _parse_inputs()
+            (blur_k, beam_l, thr, roi, black_thr, white_thr, red_thr,
+             deviation) = _parse_inputs()
         except ValueError as exc:
             status_var.set(f"Invalid input: {exc}")
             messagebox.showerror("Invalid input", str(exc))
@@ -1788,6 +1903,7 @@ def launch_gui() -> None:
                         save_plot=False,
                         black_threshold=black_thr, white_threshold=white_thr,
                         allowed_deviation_pct=deviation,
+                        red_threshold=red_thr,
                     )
                 else:
                     path = video_var.get().strip()
@@ -1797,6 +1913,7 @@ def launch_gui() -> None:
                         roi=roi, use_demo=False, save_plot=False,
                         black_threshold=black_thr, white_threshold=white_thr,
                         allowed_deviation_pct=deviation,
+                        red_threshold=red_thr,
                     )
                 if result["frames"]:
                     h, w = result["frames"][0].shape[:2]
@@ -1816,7 +1933,7 @@ def launch_gui() -> None:
                     root.after(0, lambda: _on_done(result))
             except Exception as exc:
                 if task_id[0] == my_id:
-                    root.after(0, lambda: _on_error(str(exc)))
+                    root.after(0, lambda m=str(exc): _on_error(m))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1837,10 +1954,11 @@ def launch_gui() -> None:
             return
         # Read current numeric settings; fall back to defaults on bad input.
         try:
-            blur_k, beam_l, thr_mult, _, black_thr, white_thr, deviation = _parse_inputs()
+            (blur_k, beam_l, thr_mult, _, black_thr, white_thr, red_thr,
+             deviation) = _parse_inputs()
         except ValueError:
             blur_k, beam_l, thr_mult = 5, 10.0, 0.18
-            black_thr, white_thr, deviation = 60, 200, 3.0
+            black_thr, white_thr, red_thr, deviation = 60, 200, 40, 3.0
 
         current_roi = analysis_data["beam_roi"]
         _stop_play()
@@ -1858,6 +1976,7 @@ def launch_gui() -> None:
                         blur_kernel=blur_k, threshold_multiplier=thr_mult,
                         black_threshold=black_thr, white_threshold=white_thr,
                         allowed_deviation_pct=deviation,
+                        red_threshold=red_thr,
                     )
                     sig      = r["signal"]
                     start    = r["start_idx"]
@@ -1878,6 +1997,7 @@ def launch_gui() -> None:
                         frames, beam_roi,
                         black_threshold=black_thr, white_threshold=white_thr,
                         allowed_deviation_pct=deviation,
+                        red_threshold=red_thr,
                     )
                 _sig_path = Path(tempfile.gettempdir()) / "beam_analysis_signal.png"
                 try:
@@ -1902,7 +2022,7 @@ def launch_gui() -> None:
                     root.after(0, lambda: _on_roi_done(partial))
             except Exception as exc:
                 if task_id[0] == my_id:
-                    root.after(0, lambda: _on_error(str(exc)))
+                    root.after(0, lambda m=str(exc): _on_error(m))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1970,7 +2090,7 @@ def launch_gui() -> None:
             messagebox.showerror("Unavailable", "Load and analyze a video first.")
             return
         try:
-            _, _, _, _, black_thr, white_thr, deviation = _parse_inputs()
+            _, _, _, _, black_thr, white_thr, red_thr, deviation = _parse_inputs()
         except ValueError as exc:
             status_var.set(f"Invalid input: {exc}")
             messagebox.showerror("Invalid input", str(exc))
@@ -1980,7 +2100,7 @@ def launch_gui() -> None:
         task_id[0] += 1
         my_id = task_id[0]
         _set_state("analyzing")
-        status_var.set("Detecting ROI black/white changes…")
+        status_var.set("Detecting ROI black/white/red changes…")
         roi = analysis_data["beam_roi"]
 
         def _worker():
@@ -1990,6 +2110,7 @@ def launch_gui() -> None:
                         frames.video_path, roi=roi,
                         black_threshold=black_thr, white_threshold=white_thr,
                         allowed_deviation_pct=deviation,
+                        red_threshold=red_thr,
                     )
                     partial = {k: r[k] for k in (
                         "bw_metrics", "bw_events", "bw_baseline",
@@ -2000,12 +2121,13 @@ def launch_gui() -> None:
                         frames, roi,
                         black_threshold=black_thr, white_threshold=white_thr,
                         allowed_deviation_pct=deviation,
+                        red_threshold=red_thr,
                     )
                 if task_id[0] == my_id:
                     root.after(0, lambda: _on_change_detection_done(partial))
             except Exception as exc:
                 if task_id[0] == my_id:
-                    root.after(0, lambda: _on_error(str(exc)))
+                    root.after(0, lambda m=str(exc): _on_error(m))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -2066,11 +2188,15 @@ def launch_gui() -> None:
         )
         result_vars["velocity"].set(f"{stats['velocity_mm_per_s']:.3f} mm/s")
         events = result.get("bw_events", [])
-        bw_base = result.get("bw_baseline", {"black_pct": 0.0, "white_pct": 0.0})
+        bw_base = result.get("bw_baseline",
+                             {"black_pct": 0.0, "white_pct": 0.0, "red_pct": 0.0,
+                              "red_lum_pct": 0.0})
         allowed_dev = float(result.get("bw_allowed_deviation_pct", 0.0))
         result_vars["bw_alerts"].set(
             f"{len(events)} alert(s) > {allowed_dev:.2f}%  "
             f"base B {bw_base['black_pct']:.1f}% / W {bw_base['white_pct']:.1f}%"
+            f" / R {bw_base.get('red_pct', 0.0):.1f}%"
+            f" (red lum {bw_base.get('red_lum_pct', 0.0):.1f}%)"
         )
         result_vars["bw_details"].set(format_bw_event_details(events, detected_fps))
         _update_ui()
@@ -2159,11 +2285,15 @@ def launch_gui() -> None:
         bw_metrics = analysis_data.get("bw_metrics")
         bw_text = ""
         if bw_metrics is not None and len(bw_metrics) > frame_idx:
-            black_pct, white_pct, _, dev_pct = bw_metrics[frame_idx]
+            row = bw_metrics[frame_idx]
+            black_pct, white_pct = row[BW_BLACK], row[BW_WHITE]
+            red_pct, red_lum_pct = row[BW_RED], row[BW_RED_LUM]
+            dev_pct = row[BW_DEV]
             allowed = float(analysis_data.get("bw_allowed_deviation_pct", 0.0))
             state = "VISUAL CHANGE" if float(dev_pct) > allowed else "baseline"
             bw_text = (
                 f"  black={black_pct:.1f}%  white={white_pct:.1f}%"
+                f"  red={red_pct:.1f}%  red_lum={red_lum_pct:.1f}%"
                 f"  bw_dev={dev_pct:.1f}%  allowed>{allowed:.1f}%"
             )
         debug_var.set(
@@ -2378,7 +2508,7 @@ def launch_gui() -> None:
             f"Showing visual change {idx + 1} of {len(events)} at frame {frame}."
         )
 
-    # ── black/white change log preview ───────────────────────────────────────
+    # ── black/white/red change log preview ───────────────────────────────────────
 
     def _render_bw_log_preview():
         single_pane.grid_remove()
@@ -2386,7 +2516,7 @@ def launch_gui() -> None:
         sig_pane.grid_remove()
         bw_log_pane.grid()
         log_text = analysis_data.get("bw_change_log") or (
-            "Run analysis to generate the black/white ROI change log."
+            "Run analysis to generate the black/white/red ROI change log."
         )
         bw_log_text.configure(state="normal")
         bw_log_text.delete("1.0", "end")
@@ -2497,10 +2627,10 @@ def launch_gui() -> None:
     def _export_bw_log():
         log_text = analysis_data.get("bw_change_log", "")
         if not log_text:
-            messagebox.showerror("Export failed", "No black/white log available. Run analysis first.")
+            messagebox.showerror("Export failed", "No black/white/red log available. Run analysis first.")
             return
         save_path = filedialog.asksaveasfilename(
-            title="Save black/white change log",
+            title="Save black/white/red change log",
             defaultextension=".txt",
             initialfile="bw_change_log.txt",
             filetypes=[("Text file", "*.txt"), ("All files", "*.*")],
@@ -2510,7 +2640,7 @@ def launch_gui() -> None:
         try:
             Path(save_path).write_text(log_text, encoding="utf-8")
             export_status_var.set(f"Saved: {Path(save_path).name}")
-            status_var.set(f"Black/white change log exported to {save_path}")
+            status_var.set(f"Black/white/red change log exported to {save_path}")
         except Exception as exc:
             export_status_var.set("BW log export failed.")
             messagebox.showerror("Export failed", str(exc))
@@ -2555,7 +2685,8 @@ def launch_gui() -> None:
             return
         _fill_results(analysis_data)
 
-    for _svar in (blur_var, threshold_var, black_thr_var, white_thr_var, deviation_var):
+    for _svar in (blur_var, threshold_var, black_thr_var, white_thr_var,
+                  red_thr_var, deviation_var):
         _svar.trace_add("write", _schedule_rerun)
     for _svar in (beam_var, fps_override_var):
         _svar.trace_add("write", _schedule_display_refresh)

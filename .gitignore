@@ -42,3 +42,6 @@ frame_*.jpg
 # Environment / secrets
 .env
 *.env.local
+
+# Claude Code local settings (machine-specific)
+.claude/settings.local.json
